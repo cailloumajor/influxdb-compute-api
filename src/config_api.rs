@@ -60,6 +60,8 @@ pub(crate) struct PartnerConfig {
     pub(crate) target_cycle_time: f32,
     pub(crate) target_efficiency: f32,
     pub(crate) shift_engaged: Vec<bool>,
+    /// Weekly production objective, in number of parts.
+    pub(crate) week_objective: u32,
 }
 
 #[derive(Clone)]
@@ -552,7 +554,8 @@ mod tests {
                 .with_body(indoc! {r#"{
                     "targetCycleTime": 42.42,
                     "targetEfficiency": 54.65,
-                    "shiftEngaged": [true, false, true, true]
+                    "shiftEngaged": [true, false, true, true],
+                    "weekObjective": 12345
                 }"#})
                 .with_header("content-type", "application/json")
                 .create_async()
@@ -573,7 +576,8 @@ mod tests {
                 PartnerConfig {
                     target_cycle_time: 42.42,
                     target_efficiency: 54.65,
-                    shift_engaged: vec![true, false, true, true]
+                    shift_engaged: vec![true, false, true, true],
+                    week_objective: 12345,
                 }
             );
             mock.assert_async().await;

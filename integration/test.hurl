@@ -47,4 +47,4 @@ Content-Type: application/json
 jsonpath "$" count == 18
 jsonpath "$[0].t" > 0
 jsonpath "$[0].v" == 0
-jsonpath "$[-1:].v" nth 0 == 8442
+jsonpath "$[-1:].v" nth 0 == 8000

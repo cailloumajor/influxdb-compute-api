@@ -23,7 +23,7 @@ pub(crate) struct ObjectivePoint {
     #[serde(rename = "t")]
     pub(crate) timestamp: i64,
     #[serde(rename = "v")]
-    pub(crate) value: u16,
+    pub(crate) value: u32,
 }
 
 pub(crate) type ObjectiveData = Vec<ObjectivePoint>;
@@ -36,23 +36,22 @@ pub(crate) struct WeekObjectiveRequest {
     pub(crate) pauses: Vec<(NaiveTime, NaiveTime)>,
     pub(crate) week_start: WeekStart,
     pub(crate) timezone: Tz,
-    pub(crate) target_cycle_time: f32,
-    pub(crate) target_efficiency: f32,
+    /// Number of parts to produce during the week.
+    pub(crate) week_objective: u32,
 }
 
 pub(crate) type WeekObjectiveChannel = RoundtripSender<WeekObjectiveRequest, ObjectiveData>;
 
+/// Objective graph interest points, each one associated with the number of
+/// productive seconds elapsed since the previous point.
 struct NaivePoints {
-    inner: Vec<(NaiveDateTime, u16)>,
-    production_rate: f32,
+    inner: Vec<(NaiveDateTime, i64)>,
 }
 
 impl NaivePoints {
-    fn new(start: NaiveDateTime, cycle_time: f32, efficiency: f32) -> Self {
-        let production_rate = 1.0 / cycle_time * efficiency;
+    fn new(start: NaiveDateTime) -> Self {
         Self {
             inner: vec![(start, 0)],
-            production_rate,
         }
     }
 
@@ -62,7 +61,7 @@ impl NaivePoints {
         engaged: bool,
         pauses: &[(NaiveTime, NaiveTime)],
     ) {
-        let (mut last_datetime, mut quantity) = *self.inner.last().unwrap();
+        let (mut last_datetime, _) = *self.inner.last().unwrap();
         let applied_pauses = if engaged {
             apply_time_spans(last_datetime..shift_end, pauses)
         } else {
@@ -73,20 +72,32 @@ impl NaivePoints {
             .flat_map(|(pause_start, pause_end)| [(pause_start, true), (pause_end, false)])
             .chain(iter::once((shift_end, engaged)));
         for (date_time, produced) in interest_points {
-            let elapsed = (date_time - last_datetime).num_seconds() as f32;
+            let productive_seconds = if produced {
+                (date_time - last_datetime).num_seconds()
+            } else {
+                0
+            };
             last_datetime = date_time;
-            if produced {
-                quantity += (elapsed * self.production_rate).floor() as u16;
-            }
-            self.inner.push((date_time, quantity));
+            self.inner.push((date_time, productive_seconds));
         }
     }
 
-    fn into_objective_data(self, timezone: Tz) -> ObjectiveData {
+    fn total_productive_seconds(&self) -> i64 {
+        self.inner.iter().map(|(_, seconds)| seconds).sum()
+    }
+
+    /// Converts to objective data, using `quantity_fn` to compute the cumulative
+    /// quantity at each point from the productive seconds since previous point.
+    fn into_objective_data(
+        self,
+        timezone: Tz,
+        mut quantity_fn: impl FnMut(i64) -> u32,
+    ) -> ObjectiveData {
         self.inner
             .into_iter()
-            .map(|(date_time, value)| {
+            .map(|(date_time, productive_seconds)| {
                 let timestamp = date_time.and_local_timezone(timezone).unwrap().timestamp();
+                let value = quantity_fn(productive_seconds);
                 ObjectivePoint { timestamp, value }
             })
             .collect()
@@ -108,13 +119,16 @@ impl ProductionObjective {
                         find_shift_bounds(&request.timezone, &request.shift_start_times);
                     let shift_start = shift_span.0.naive_local();
                     let shift_end = shift_span.1.naive_local();
-                    let mut naive_points = NaivePoints::new(
-                        shift_start,
-                        request.target_cycle_time,
-                        request.target_efficiency,
-                    );
+                    let production_rate =
+                        1.0 / request.target_cycle_time * request.target_efficiency;
+                    let mut naive_points = NaivePoints::new(shift_start);
                     naive_points.push_shift(shift_end, true, &request.pauses);
-                    let objective_points = naive_points.into_objective_data(request.timezone);
+                    let mut quantity = 0;
+                    let objective_points =
+                        naive_points.into_objective_data(request.timezone, |seconds| {
+                            quantity += (seconds as f32 * production_rate).floor() as u32;
+                            quantity
+                        });
                     if reply_tx.send(objective_points).is_err() {
                         error!(kind = "response channel sending");
                     }
@@ -160,15 +174,24 @@ impl ProductionObjective {
                             (date_time, engaged)
                         });
                     let (first_datetime, _) = shifts_iter.next().unwrap();
-                    let mut naive_points = NaivePoints::new(
-                        first_datetime,
-                        request.target_cycle_time,
-                        request.target_efficiency,
-                    );
+                    let mut naive_points = NaivePoints::new(first_datetime);
                     for (shift_end, engaged) in shifts_iter {
                         naive_points.push_shift(shift_end, engaged, &request.pauses);
                     }
-                    let objective_points = naive_points.into_objective_data(request.timezone);
+                    // Spread the week objective evenly over productive time, computing
+                    // from cumulative seconds so the last point reaches the objective.
+                    let total_seconds = naive_points.total_productive_seconds();
+                    let week_objective = i64::from(request.week_objective);
+                    let mut elapsed_seconds = 0;
+                    let objective_points =
+                        naive_points.into_objective_data(request.timezone, |seconds| {
+                            elapsed_seconds += seconds;
+                            if total_seconds == 0 {
+                                0
+                            } else {
+                                (elapsed_seconds * week_objective / total_seconds) as u32
+                            }
+                        });
                     if reply_tx.send(objective_points).is_err() {
                         error!(kind = "response channel sending");
                     }
@@ -304,8 +327,7 @@ mod tests {
                 pauses: pauses_fixture(),
                 week_start,
                 timezone: UTC,
-                target_cycle_time: 60.0,
-                target_efficiency: 1.0,
+                week_objective: 860,
             };
             let actor = ProductionObjective;
             let (channel, task) = actor.handle_week_objective();
@@ -367,6 +389,30 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn reaches_objective_exactly() {
+            override_now(Some("2023-09-19T14:00:00Z".parse().unwrap()));
+            let week_start = WeekStart {
+                day: chrono::Weekday::Tue,
+                shift_index: 1,
+            };
+            let request = WeekObjectiveRequest {
+                shift_start_times: start_times_fixture(),
+                shift_engaged: vec![true, false, true],
+                pauses: pauses_fixture(),
+                week_start,
+                timezone: UTC,
+                week_objective: 1001,
+            };
+            let actor = ProductionObjective;
+            let (channel, task) = actor.handle_week_objective();
+            let points = channel.roundtrip(request).await.unwrap();
+            assert_eq!(points.first().unwrap().value, 0);
+            assert_eq!(points.last().unwrap().value, 1001);
+            assert!(points.windows(2).all(|w| w[0].value <= w[1].value));
+            assert!(!task.is_finished());
+        }
+
+        #[tokio::test]
         async fn second_engagement_configuration() {
             override_now(Some("2023-09-19T14:00:00Z".parse().unwrap()));
             let week_start = WeekStart {
@@ -379,8 +425,7 @@ mod tests {
                 pauses: pauses_fixture(),
                 week_start,
                 timezone: UTC,
-                target_cycle_time: 60.0,
-                target_efficiency: 1.0,
+                week_objective: 430,
             };
             let actor = ProductionObjective;
             let (channel, task) = actor.handle_week_objective();
