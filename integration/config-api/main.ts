@@ -11,16 +11,19 @@ const partnersConfig = {
         targetCycleTime: 21.2,
         targetEfficiency: 0,
         shiftEngaged: [],
+        weekObjective: 0,
     },
     id2: {
         targetCycleTime: 21.3,
         targetEfficiency: 0,
         shiftEngaged: [],
+        weekObjective: 0,
     },
     id3: {
         targetCycleTime: 10.0,
         targetEfficiency: 0.7,
         shiftEngaged: [true, false, false, true, true],
+        weekObjective: 8000,
     },
 }
 

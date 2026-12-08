@@ -221,9 +221,9 @@ async fn week_objective_handler(
         })?;
     let partner_config_request = PartnerConfigRequest { id };
     let PartnerConfig {
-        target_cycle_time,
-        target_efficiency,
         shift_engaged,
+        week_objective,
+        ..
     } = state
         .partner_config_channel
         .roundtrip(partner_config_request)
@@ -238,15 +238,14 @@ async fn week_objective_handler(
         pauses,
         week_start,
         timezone: client_timezone.into_inner(),
-        target_cycle_time,
-        target_efficiency,
+        week_objective,
     };
     state
         .week_objective_channel
         .roundtrip(objective_request)
         .await
         .map_err(|err| {
-            error!(kind = "shift objective channel roundtrip", %err);
+            error!(kind = "week objective channel roundtrip", %err);
             INTERNAL_ERROR
         })
         .map(Json)
@@ -290,6 +289,7 @@ mod tests {
                 target_cycle_time: Default::default(),
                 target_efficiency: Default::default(),
                 shift_engaged: Default::default(),
+                week_objective: Default::default(),
             };
             reply_tx.send(config).expect("error sending response");
         });
